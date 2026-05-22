@@ -1,567 +1,581 @@
+"""
+Hybrid Multi-Modal Biometric Authentication System
+
+This script serves as the primary entrypoint for the Hybrid Multi-Modal Biometric
+System, incorporating Face, Fingerprint, and Palmprint recognition. It includes
+support for both real-time webcam capture and local image uploads, fusing
+extracted features via a Transformer Encoder architecture.
+"""
+
 import os
 import sys
+import logging
 import cv2
+import numpy as np
+import torch
+from typing import Dict, Optional, Tuple, List
 from tkinter import Tk, filedialog
-from inference.verify_face import verify as verify_face
-from inference.verify_finger import verify as verify_finger
-from inference.verify_palm import verify as verify_palm
-from fusion.weighted_fusion import weighted_fusion as fuse
 
-def check_models_exist():
-    """Check if trained models exist"""
-    required_models = [
-        "models/face_model.h5",
-        "models/finger_model.h5", 
-        "models/palm_model.h5",
-        "models/face_classes.json"
+# Configure clean logging format
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S"
+)
+logger = logging.getLogger("BiometricSystem")
+
+# Setup project root pathing
+ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+if sys.platform.startswith('win'):
+    sys.stdout.reconfigure(encoding='utf-8')
+
+# Import custom neural network models
+from fingerprintv2.model_fp import FingerprintNet
+from palmprint.model_p import PalmprintNet
+from transform.transformer_feature_fusion import TransformerFeatureFusion
+
+# Global model and database holders
+device: torch.device = torch.device("cpu")
+face_analysis_app = None
+fingerprint_model: Optional[FingerprintNet] = None
+palmprint_model: Optional[PalmprintNet] = None
+fusion_model: Optional[TransformerFeatureFusion] = None
+
+face_database: Optional[Dict[str, np.ndarray]] = None
+fingerprint_database: Optional[Dict[str, np.ndarray]] = None
+palmprint_database: Optional[Dict[str, np.ndarray]] = None
+fused_database: Optional[Dict[str, torch.Tensor]] = None
+
+
+def check_system_assets() -> bool:
+    """
+    Verifies that all required PyTorch checkpoints and database files
+    are present in the workspace.
+    
+    Returns:
+        bool: True if all assets are present, False otherwise.
+    """
+    required_paths = [
+        os.path.join(ROOT_DIR, "templates", "face_db.npy"),
+        os.path.join(ROOT_DIR, "fingerprintv2", "fp_db.npy"),
+        os.path.join(ROOT_DIR, "palmprint", "palm_db.npy"),
+        os.path.join(ROOT_DIR, "transform", "fused_db.npy"),
+        os.path.join(ROOT_DIR, "fingerprintv2", "fp_model.pth"),
+        os.path.join(ROOT_DIR, "palmprint", "palm_model.pth"),
+        os.path.join(ROOT_DIR, "transform", "fusion_transformer.pth")
     ]
     
-    missing_models = [m for m in required_models if not os.path.exists(m)]
+    missing_assets = [path for path in required_paths if not os.path.exists(path)]
     
-    if missing_models:
-        print("❌ Missing trained models:")
-        for m in missing_models:
-            print(f"   - {m}")
-        print("\nPlease train models first:")
-        print("cd training && python train_face.py")
-        print("cd training && python train_finger.py")
-        print("cd training && python train_palm.py")
+    if missing_assets:
+        logger.error("Missing required system assets/models:")
+        for path in missing_assets:
+            relative_path = os.path.relpath(path, ROOT_DIR)
+            logger.error(f"  - {relative_path}")
+        logger.info("Please ensure all pre-trained models and database templates are placed in their respective directories.")
         return False
+        
     return True
 
-def create_input_folder():
-    """Create input folder if it doesn't exist"""
-    os.makedirs("input", exist_ok=True)
 
-def capture_from_camera(modality):
+def ensure_input_directory() -> None:
+    """Creates the input directory for captured/uploaded session frames if it does not exist."""
+    os.makedirs(os.path.join(ROOT_DIR, "input"), exist_ok=True)
+
+
+def load_grayscale_image(path: str) -> Optional[np.ndarray]:
     """
-    Capture image from webcam for a specific modality
+    Loads an image as grayscale. If a directory is provided, reads the first available image.
     
     Args:
-        modality: "face", "finger", or "palm"
+        path (str): Filepath or directory containing the image.
+        
+    Returns:
+        Optional[np.ndarray]: The loaded grayscale image, or None if reading failed.
     """
-    print(f"\n📷 Capturing {modality} image...")
-    print("   Press SPACE to capture, ESC to cancel")
+    if os.path.isdir(path):
+        image_files = [
+            f for f in os.listdir(path)
+            if f.lower().endswith((".jpg", ".png", ".jpeg", ".bmp"))
+        ]
+        if not image_files:
+            return None
+        path = os.path.join(path, image_files[0])
+    
+    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        logger.warning(f"Failed to load image: {path}")
+    return img
+
+
+def extract_face_embedding(path: str) -> Optional[torch.Tensor]:
+    """
+    Extracts face embedding using the preloaded FaceAnalysis module.
+    
+    Args:
+        path (str): Path to the face image.
+        
+    Returns:
+        Optional[torch.Tensor]: The normalized face embedding tensor on the active device.
+    """
+    img = cv2.imread(path)
+    if img is None:
+        logger.warning(f"Could not read face image from: {path}")
+        return None
+        
+    rgb_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    faces = face_analysis_app.get(rgb_img)
+    if not faces:
+        logger.warning("No face detected in the image.")
+        return None
+        
+    # Return the normalized ArcFace embedding
+    embedding = faces[0].normed_embedding
+    return torch.tensor(embedding, dtype=torch.float32, device=device)
+
+
+def extract_fingerprint_embedding(path: str) -> Optional[torch.Tensor]:
+    """
+    Extracts fingerprint embedding using the PyTorch FingerprintNet.
+    
+    Args:
+        path (str): Path to the fingerprint image.
+        
+    Returns:
+        Optional[torch.Tensor]: The normalized fingerprint embedding tensor.
+    """
+    img = load_grayscale_image(path)
+    if img is None:
+        logger.warning("Fingerprint image could not be loaded.")
+        return None
+        
+    resized_img = cv2.resize(img, (128, 128)) / 255.0
+    tensor_input = torch.tensor(resized_img, dtype=torch.float32, device=device)
+    tensor_input = tensor_input.unsqueeze(0).unsqueeze(0)  # Shape: (1, 1, 128, 128)
+    
+    with torch.no_grad():
+        embedding = fingerprint_model(tensor_input)[0]
+    return embedding / torch.norm(embedding)
+
+
+def extract_palmprint_embedding(path: str) -> Optional[torch.Tensor]:
+    """
+    Extracts palmprint embedding using the PyTorch PalmprintNet.
+    
+    Args:
+        path (str): Path to the palmprint image.
+        
+    Returns:
+        Optional[torch.Tensor]: The normalized palmprint embedding tensor.
+    """
+    img = load_grayscale_image(path)
+    if img is None:
+        logger.warning("Palmprint image could not be loaded.")
+        return None
+        
+    resized_img = cv2.resize(img, (128, 128)) / 255.0
+    tensor_input = torch.tensor(resized_img, dtype=torch.float32, device=device)
+    tensor_input = tensor_input.unsqueeze(0).unsqueeze(0)  # Shape: (1, 1, 128, 128)
+    
+    with torch.no_grad():
+        embedding = palmprint_model(tensor_input)[0]
+    return embedding / torch.norm(embedding)
+
+
+def capture_from_webcam(modality: str) -> bool:
+    """
+    Captures an image from the default camera for a specific modality.
+    
+    Args:
+        modality (str): The biometric modality (e.g., 'face', 'finger', 'palm').
+        
+    Returns:
+        bool: True if capture was successful, False otherwise.
+    """
+    logger.info(f"Opening camera for {modality.upper()} capture...")
+    logger.info("Instructions: Press SPACE to capture, ESC to cancel.")
     
     cam = cv2.VideoCapture(0)
-    
     if not cam.isOpened():
-        print("❌ Could not open camera")
+        logger.error("Could not open the webcam. Please verify connections.")
         return False
-    
-    # Set camera resolution
+        
     cam.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    
     captured = False
     
     while True:
         ret, frame = cam.read()
         if not ret:
-            print("❌ Failed to capture frame")
+            logger.error("Failed to read frame from webcam.")
             break
+            
+        display_frame = frame.copy()
         
-        # Show instructions on frame
-        cv2.putText(frame, f"Capture {modality}", (10, 30), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        cv2.putText(frame, "Press SPACE to capture", (10, 70), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(frame, "Press ESC to cancel", (10, 110), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
+        # Add visual layout indicators to camera feed
+        cv2.putText(
+            display_frame, f"Capture: {modality.upper()}", (15, 35),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2
+        )
+        cv2.putText(
+            display_frame, "SPACE: Capture  |  ESC: Cancel", (15, 450),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1
+        )
         
-        cv2.imshow(f"Capture {modality}", frame)
-        
+        cv2.imshow(f"Webcam capture - {modality.capitalize()}", display_frame)
         key = cv2.waitKey(1) & 0xFF
         
-        if key == 32:  # SPACE key to capture
-            save_path = f"input/{modality}.jpg"
+        if key == 32:  # SPACE
+            save_path = os.path.join(ROOT_DIR, "input", f"{modality}.jpg")
             cv2.imwrite(save_path, frame)
-            print(f"✅ {modality.capitalize()} captured and saved to: {save_path}")
+            logger.info(f"Successfully captured and saved to: {save_path}")
             captured = True
             break
-        elif key == 27:  # ESC key to cancel
-            print(f"⚠️  {modality.capitalize()} capture cancelled")
+        elif key == 27:  # ESC
+            logger.warning(f"Capture sequence for {modality} was cancelled.")
             break
-    
+            
     cam.release()
     cv2.destroyAllWindows()
-    
-    # Small delay to ensure window closes
-    cv2.waitKey(1)
-    
+    cv2.waitKey(1)  # Refresh window manager to close visual frames
     return captured
 
-def upload_from_file(modality):
+
+def select_image_file(modality: str) -> bool:
     """
-    Upload image from file for a specific modality
+    Launches a file selection GUI dialog for a specific modality and saves it.
     
     Args:
-        modality: "face", "finger", or "palm"
+        modality (str): The biometric modality.
+        
+    Returns:
+        bool: True if a file was successfully loaded, False otherwise.
     """
-    print(f"\n📁 Uploading {modality} image...")
+    logger.info(f"Opening dialog window to select {modality.upper()} image...")
     
-    # Create Tkinter root window and hide it
     root = Tk()
     root.withdraw()
     root.attributes('-topmost', True)
     
-    # Open file dialog
-    file_path = filedialog.askopenfilename(
-        title=f"Select {modality} image",
+    selected_path = filedialog.askopenfilename(
+        title=f"Select {modality.capitalize()} Image",
         filetypes=[
             ("Image files", "*.jpg *.jpeg *.png *.bmp"),
-            ("JPEG files", "*.jpg *.jpeg"),
-            ("PNG files", "*.png"),
             ("All files", "*.*")
         ]
     )
     
-    if file_path:
-        if os.path.exists(file_path):
-            # Read and save the image
+    root.destroy()
+    
+    if selected_path:
+        selected_path = selected_path.strip().strip("'\"")
+        if os.path.exists(selected_path):
             try:
-                img = cv2.imread(file_path)
+                img = cv2.imread(selected_path)
                 if img is None:
-                    print(f"❌ Could not read image: {file_path}")
+                    logger.error(f"Failed to decode the selected image file: {selected_path}")
                     return False
-                
-                save_path = f"input/{modality}.jpg"
-                cv2.imwrite(save_path, img)
-                print(f"✅ {modality.capitalize()} uploaded: {file_path}")
-                print(f"   Saved to: {save_path}")
+                    
+                destination = os.path.join(ROOT_DIR, "input", f"{modality}.jpg")
+                cv2.imwrite(destination, img)
+                logger.info(f"Loaded {modality.capitalize()} template: {selected_path}")
                 return True
             except Exception as e:
-                print(f"❌ Error saving image: {e}")
+                logger.error(f"Error while copying selected file: {e}")
                 return False
         else:
-            print(f"❌ File does not exist: {file_path}")
+            logger.error(f"Target path does not exist: {selected_path}")
             return False
-    else:
-        print(f"⚠️  No file selected for {modality}")
-        return False
+            
+    logger.warning(f"No file selected for {modality}.")
+    return False
 
-def capture_all_modalities():
-    """Capture all three modalities"""
-    create_input_folder()
+
+def verify_biometric_inputs() -> None:
+    """
+    Performs verification by processing current session files in the input folder
+    and evaluating similarity metrics using deep features and transformer fusion.
+    """
+    print("\n" + "=" * 60)
+    print("                AUTHENTICATION SYSTEM VERIFICATION")
+    print("=" * 60)
     
     modalities = ["face", "finger", "palm"]
+    available_files = []
     
-    print("\n" + "="*60)
-    print("        CAPTURE ALL BIOMETRIC MODALITIES")
-    print("="*60)
-    
-    for modality in modalities:
-        while True:
-            print(f"\n📸 {modality.upper()} CAPTURE")
-            print("1. Use Camera")
-            print("2. Upload from File")
-            print("3. Skip this modality")
+    for mod in modalities:
+        path = os.path.join(ROOT_DIR, "input", f"{mod}.jpg")
+        if os.path.exists(path):
+            available_files.append(mod)
             
-            choice = input("\nChoose option (1-3): ").strip()
-            
-            if choice == "1":
-                if capture_from_camera(modality):
-                    break
-                else:
-                    print("⚠️  Capture failed. Try again or choose another option.")
-            elif choice == "2":
-                if upload_from_file(modality):
-                    break
-                else:
-                    print("⚠️  Upload failed. Try again or choose another option.")
-            elif choice == "3":
-                print(f"⚠️  Skipping {modality} capture")
-                # Remove existing file if any
-                if os.path.exists(f"input/{modality}.jpg"):
-                    os.remove(f"input/{modality}.jpg")
-                break
-            else:
-                print("❌ Invalid choice. Please enter 1, 2, or 3.")
-    
-    # Check which modalities were captured
-    captured_modalities = []
-    for modality in modalities:
-        if os.path.exists(f"input/{modality}.jpg"):
-            captured_modalities.append(modality)
-    
-    if captured_modalities:
-        print(f"\n✅ Captured modalities: {', '.join(captured_modalities)}")
-        return True
-    else:
-        print("\n❌ No modalities captured")
-        return False
-
-def verify_captured_images():
-    """Verify the captured/uploaded images"""
-    print("\n" + "="*60)
-    print("       VERIFICATION IN PROGRESS")
-    print("="*60)
-    
-    # Check which images exist
-    available_images = []
-    for modality in ["face", "finger", "palm"]:
-        if os.path.exists(f"input/{modality}.jpg"):
-            available_images.append(modality)
-    
-    if not available_images:
-        print("❌ No images to verify")
+    if len(available_files) < 3:
+        logger.error("Verification failed: Requires Face, Fingerprint, and Palmprint inputs.")
+        print("=" * 60)
         return
-    
-    print(f"📸 Available images: {', '.join(available_images)}")
-    
+        
     try:
-        results = {}
+        embeddings = {}
+        logger.info("Extracting spatial facial representations...")
+        embeddings["face"] = extract_face_embedding(os.path.join(ROOT_DIR, "input", "face.jpg"))
         
-        # Verify each available modality
-        if "face" in available_images:
-            face_person, face_score = verify_face("input/face.jpg")
-            results["face"] = (face_person, face_score)
+        logger.info("Extracting micro-texture fingerprint descriptors...")
+        embeddings["finger"] = extract_fingerprint_embedding(os.path.join(ROOT_DIR, "input", "finger.jpg"))
         
-        if "finger" in available_images:
-            finger_person, finger_score = verify_finger("input/finger.jpg")
-            results["finger"] = (finger_person, finger_score)
+        logger.info("Extracting structural palmprint descriptors...")
+        embeddings["palm"] = extract_palmprint_embedding(os.path.join(ROOT_DIR, "input", "palm.jpg"))
         
-        if "palm" in available_images:
-            palm_person, palm_score = verify_palm("input/palm.jpg")
-            results["palm"] = (palm_person, palm_score)
-        
-        # Display individual results
-        print(f"\n📊 INDIVIDUAL MODALITY RESULTS:")
-        for modality, (person, score) in results.items():
-            print(f"   {modality.capitalize():<12} {person} ({score:.3f})")
-        
-        # Check if all agree
-        if len(results) > 1:
-            persons = [person for person, _ in results.values()]
-            if all(p == persons[0] for p in persons):
-                identified_person = persons[0]
-                print(f"\n✅ All modalities agree: {identified_person}")
-                
-                # Get verification scores for this person
-                verification_scores = {}
-                if "face" in results:
-                    verification_scores["face"] = verify_face("input/face.jpg", identified_person)
-                if "finger" in results:
-                    verification_scores["finger"] = verify_finger("input/finger.jpg", identified_person)
-                if "palm" in results:
-                    verification_scores["palm"] = verify_palm("input/palm.jpg", identified_person)
-                
-                # Fusion (only if we have at least 2 modalities)
-                if len(verification_scores) >= 2:
-                    scores_list = list(verification_scores.values())
-                    
-                    # Apply different fusion based on number of modalities
-                    if len(scores_list) == 3:
-                        # All three: face, finger, palm
-                        final_score = fuse(scores_list[0], scores_list[1], scores_list[2])
-                        weights = "(0.4, 0.3, 0.3)"
-                    elif len(scores_list) == 2:
-                        # Two modalities
-                        if "face" in verification_scores and "finger" in verification_scores:
-                            final_score = 0.6 * verification_scores["face"] + 0.4 * verification_scores["finger"]
-                            weights = "(0.6, 0.4)"
-                        elif "face" in verification_scores and "palm" in verification_scores:
-                            final_score = 0.6 * verification_scores["face"] + 0.4 * verification_scores["palm"]
-                            weights = "(0.6, 0.4)"
-                        else:  # finger + palm
-                            final_score = 0.5 * verification_scores["finger"] + 0.5 * verification_scores["palm"]
-                            weights = "(0.5, 0.5)"
-                    
-                    print(f"\n🔐 VERIFICATION SCORES for {identified_person}:")
-                    for modality, score in verification_scores.items():
-                        print(f"   {modality.capitalize():<12} {score:.3f}")
-                    
-                    print(f"\n⚖️  FUSION (weights {weights}): {final_score:.3f}")
-                    
-                    # Decision
-                    THRESHOLD = 0.85
-                    print("\n" + "-"*60)
-                    if final_score >= THRESHOLD:
-                        print(f"✅ ACCESS GRANTED for {identified_person}")
-                        print(f"   Confidence: {final_score:.1%}")
-                        security_level = "HIGH" if final_score > 0.9 else "MEDIUM" if final_score > 0.8 else "LOW"
-                        print(f"   Security Level: {security_level}")
-                    else:
-                        print(f"❌ ACCESS DENIED")
-                        print(f"   Score {final_score:.3f} < Threshold {THRESHOLD}")
-                
-                else:
-                    print("\n⚠️  Only one modality available - cannot perform fusion")
-                    print("   Need at least 2 modalities for reliable verification")
+        # Verify extraction status
+        failed_modalities = [k for k, v in embeddings.items() if v is None]
+        if failed_modalities:
+            logger.error(f"Feature extraction failed for modalities: {failed_modalities}")
+            print("=" * 60)
+            return
             
-            else:
-                print("\n❌ MODALITIES DISAGREE - ACCESS DENIED")
-                print("   Different persons detected:")
-                for modality, (person, score) in results.items():
-                    print(f"   {modality.capitalize()}: {person} ({score:.3f})")
-                print("\n⚠️  Possible security threat or poor quality images")
+        # Match each modality against its respective database
+        matches = {}
+        for mod in modalities:
+            best_identity = "Unknown"
+            highest_similarity = -1.0
+            
+            db = face_database if mod == "face" else fingerprint_database if mod == "finger" else palmprint_database
+            query_emb = embeddings[mod]
+            
+            for identity in db.keys():
+                ref_emb = torch.tensor(db[identity], dtype=torch.float32, device=device)
+                similarity = torch.cosine_similarity(query_emb.unsqueeze(0), ref_emb.unsqueeze(0)).item()
+                
+                if similarity > highest_similarity:
+                    highest_similarity = similarity
+                    best_identity = identity
+                    
+            matches[mod] = (best_identity, highest_similarity)
+            
+        print("\n--- INDIVIDUAL MODALITY RESULTS ---")
+        for mod, (identity, score) in matches.items():
+            name = mod.capitalize()
+            print(f"  * {name:<12} Identified User: {identity:<8} (Similarity: {score:.4f})")
+            
+        identities = [match[0] for match in matches.values()]
         
+        # Check cross-modality consensus
+        if all(identity == identities[0] for identity in identities):
+            matched_user = identities[0]
+            print(f"\n[Consensus] All modalities align on: User {matched_user}")
+            
+            # Target Gating Thresholds
+            face_threshold = 0.75
+            finger_threshold = 0.75
+            palm_threshold = 0.75
+            
+            sim_scores = {mod: matches[mod][1] for mod in modalities}
+            
+            # Gating validation check
+            gating_passed = True
+            for mod in modalities:
+                thresh = face_threshold if mod == "face" else finger_threshold if mod == "finger" else palm_threshold
+                if sim_scores[mod] < thresh:
+                    logger.warning(f"User {matched_user} failed gating threshold for {mod} ({sim_scores[mod]:.4f} < {thresh})")
+                    gating_passed = False
+                    
+            if not gating_passed:
+                print("\n>>> STATUS: ACCESS DENIED (Failed individual modality thresholds) <<<")
+                print("=" * 60)
+                return
+                
+            # Perform Transformer Feature Fusion
+            logger.info("Applying Transformer Feature Fusion across modalities...")
+            with torch.no_grad():
+                fused_query = fusion_model(
+                    embeddings["face"].unsqueeze(0),
+                    embeddings["finger"].unsqueeze(0),
+                    embeddings["palm"].unsqueeze(0)
+                )
+            
+            fused_ref = fused_database[matched_user].unsqueeze(0)
+            fusion_score = torch.cosine_similarity(fused_query, fused_ref).item()
+            
+            fusion_threshold = 0.91
+            print(f"\nFusion Classifier: Transformer Attention Model")
+            print(f"Combined Score    : {fusion_score:.4f}")
+            
+            print("-" * 60)
+            if fusion_score >= fusion_threshold:
+                print(f"STATUS: ACCESS GRANTED for User {matched_user}")
+                print(f"Confidence Level  : {fusion_score:.2%}")
+                sec_level = "HIGH" if fusion_score > 0.94 else "MEDIUM" if fusion_score > 0.91 else "STANDARD"
+                print(f"Security Index    : {sec_level}")
+            else:
+                print("STATUS: ACCESS DENIED")
+                print(f"Details           : Score {fusion_score:.4f} below fusion limit ({fusion_threshold})")
         else:
-            print("\n⚠️  Only one modality captured")
-            modality, (person, score) = list(results.items())[0]
-            print(f"   {modality.capitalize()} identifies: {person} ({score:.3f})")
-            print("   Need at least 2 modalities for reliable verification")
-    
+            print("\n>>> STATUS: ACCESS DENIED (Modalities Disagree) <<<")
+            print("Mismatch Details:")
+            for mod in modalities:
+                identity, score = matches[mod]
+                print(f"  - {mod.capitalize():<10} User {identity:<5} (Similarity: {score:.4f})")
+            logger.warning("Potential presentation attack or high-noise mismatched biometrics detected.")
+            
     except Exception as e:
-        print(f"\n❌ Verification failed: {e}")
-        print("Possible issues:")
-        print("1. Corrupted image files")
-        print("2. Images don't match expected format/size")
-        print("3. Model loading error")
-    
-    print("="*60)
-
-def run_evaluation():
-    """Run the complete evaluation"""
-    print("\n📊 Running system evaluation...")
-    print("This will test all modalities and calculate accuracy metrics.")
-    
-    # Check if evaluation script exists
-    if not os.path.exists("evaluation/evaluate_complete.py"):
-        print("❌ Evaluation script not found")
-        print("Please ensure 'evaluation/evaluate_complete.py' exists")
-        return
-    
-    try:
-        import subprocess
-        result = subprocess.run([sys.executable, "evaluation/evaluate_complete.py"], 
-                              capture_output=True, text=True)
+        logger.error(f"An unexpected error occurred during verification: {e}")
+        import traceback
+        traceback.print_exc()
         
-        print("\n" + "="*60)
-        print("EVALUATION RESULTS")
-        print("="*60)
-        print(result.stdout)
-        if result.stderr:
-            print("ERRORS:")
-            print(result.stderr)
-        
-    except Exception as e:
-        print(f"❌ Evaluation failed: {e}")
+    print("=" * 60)
 
-def clear_input_folder():
-    """Clear the input folder"""
-    if os.path.exists("input"):
-        for file in os.listdir("input"):
-            if file.endswith(('.jpg', '.jpeg', '.png')):
-                os.remove(f"input/{file}")
-        print("✅ Input folder cleared")
 
-def main():
-    """Main application menu"""
+def purge_input_cache() -> None:
+    """Deletes temporary files in the input folder to preserve security and session hygiene."""
+    input_dir = os.path.join(ROOT_DIR, "input")
+    if os.path.exists(input_dir):
+        for file in os.listdir(input_dir):
+            if file.lower().endswith(('.jpg', '.jpeg', '.png')):
+                try:
+                    os.remove(os.path.join(input_dir, file))
+                except OSError as e:
+                    logger.warning(f"Could not purge temporary file {file}: {e}")
+
+
+def main() -> None:
+    """Main terminal interface workflow."""
+    global device, face_analysis_app, fingerprint_model, palmprint_model, fusion_model
+    global face_database, fingerprint_database, palmprint_database, fused_database
     
-    # Check models first
-    if not check_models_exist():
+    # Pre-flight asset check
+    if not check_system_assets():
         sys.exit(1)
+        
+    logger.info("Initializing PyTorch device configurations...")
+    # Use MPS on Apple devices, CUDA on NVidia devices, otherwise CPU
+    if torch.backends.mps.is_available():
+        device = torch.device("mps")
+    elif torch.cuda.is_available():
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
+        
+    logger.info(f"Active deep learning execution unit: {device.type.upper()}")
     
-    create_input_folder()
+    # Load databases
+    try:
+        logger.info("Loading reference databases into memory...")
+        face_database = np.load(os.path.join(ROOT_DIR, "templates", "face_db.npy"), allow_pickle=True).item()
+        fingerprint_database = np.load(os.path.join(ROOT_DIR, "fingerprintv2", "fp_db.npy"), allow_pickle=True).item()
+        palmprint_database = np.load(os.path.join(ROOT_DIR, "palmprint", "palm_db.npy"), allow_pickle=True).item()
+        
+        fused_db_raw = np.load(os.path.join(ROOT_DIR, "transform", "fused_db.npy"), allow_pickle=True).item()
+        fused_database = {
+            user: torch.tensor(feat, dtype=torch.float32, device=device)
+            for user, feat in fused_db_raw.items()
+        }
+        
+    except Exception as e:
+        logger.critical(f"Database templates failed to load: {e}")
+        sys.exit(1)
+        
+    # Load models
+    try:
+        logger.info("Initializing FaceAnalysis (InsightFace buffalo_l)...")
+        # Load InsightFace on cpu or gpu accordingly
+        ctx_id = 0 if device.type in ["cuda", "mps"] else -1
+        from insightface.app import FaceAnalysis
+        face_analysis_app = FaceAnalysis(name="buffalo_l")
+        face_analysis_app.prepare(ctx_id=ctx_id, det_size=(640, 640))
+        
+        logger.info("Loading PyTorch fingerprint network model weights...")
+        fingerprint_model = FingerprintNet().to(device)
+        fingerprint_model.load_state_dict(
+            torch.load(os.path.join(ROOT_DIR, "fingerprintv2", "fp_model.pth"), map_location=device)
+        )
+        fingerprint_model.eval()
+        
+        logger.info("Loading PyTorch palmprint network model weights...")
+        palmprint_model = PalmprintNet().to(device)
+        palmprint_model.load_state_dict(
+            torch.load(os.path.join(ROOT_DIR, "palmprint", "palm_model.pth"), map_location=device)
+        )
+        palmprint_model.eval()
+        
+        logger.info("Loading PyTorch feature fusion transformer network weights...")
+        fusion_model = TransformerFeatureFusion().to(device)
+        fusion_model.load_state_dict(
+            torch.load(os.path.join(ROOT_DIR, "transform", "fusion_transformer.pth"), map_location=device)
+        )
+        fusion_model.eval()
+        
+        logger.info("All models loaded successfully!")
+    except Exception as e:
+        logger.critical(f"Neural models initialization failed: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+        
+    ensure_input_directory()
     
     while True:
-        print("\n" + "="*60)
-        print("           HYBRID MULTI-MODAL BIOMETRIC SYSTEM")
-        print("="*60)
-        print("1. 📸 Capture & Verify (Camera/Upload)")
-        print("2. 🔄 Verify Existing Images (from input/ folder)")
-        print("3. 📊 Run System Evaluation")
-        print("4. 🧹 Clear Input Folder")
-        print("5. 🚪 Exit")
+        print("\n" + "=" * 60)
+        print("          HYBRID MULTI-MODAL BIOMETRIC SYSTEM")
+        print("=" * 60)
+        print("  1. 📷 Real-Time Camera Acquisition Sequence")
+        print("  2. 📁 Upload Biometric Image Files")
+        print("  3. 🚪 Exit System")
+        print("=" * 60)
         
         try:
-            choice = input("\nSelect option (1-5): ").strip()
+            choice = input("\nSelect operation [1-3]: ").strip()
             
             if choice == "1":
-                # Capture new images and verify
-                if capture_all_modalities():
-                    verify_captured_images()
-            
+                purge_input_cache()
+                print("\n>>> Beginning camera capture loop...")
+                
+                if not capture_from_webcam("face"):
+                    continue
+                if not capture_from_webcam("finger"):
+                    continue
+                if not capture_from_webcam("palm"):
+                    continue
+                    
+                verify_biometric_inputs()
+                
             elif choice == "2":
-                # Verify existing images
-                verify_captured_images()
-            
+                purge_input_cache()
+                print("\n>>> Launching image selector sequence...")
+                
+                if not select_image_file("face"):
+                    continue
+                if not select_image_file("finger"):
+                    continue
+                if not select_image_file("palm"):
+                    continue
+                    
+                verify_biometric_inputs()
+                
             elif choice == "3":
-                # Run evaluation
-                run_evaluation()
-                input("\nPress Enter to continue...")
-            
-            elif choice == "4":
-                # Clear input folder
-                clear_input_folder()
-            
-            elif choice == "5":
-                print("\n👋 Goodbye! Thank you for using the system.")
+                purge_input_cache()
+                print("\nShutting down biometric scanner. System offline.")
                 break
-            
             else:
-                print("❌ Invalid choice. Please enter 1-5.")
-        
+                print("Invalid input. Please enter a number from 1 to 3.")
+                
         except KeyboardInterrupt:
-            print("\n\n👋 Goodbye!")
+            purge_input_cache()
+            print("\n\nSystem interrupted. Exiting.")
             break
-        
         except Exception as e:
-            print(f"❌ Error: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.error(f"Error in menu loop: {e}")
+
 
 if __name__ == "__main__":
-    # Welcome message
-    print("\n" + "="*60)
-    print("        WELCOME TO HYBRID BIOMETRIC SYSTEM")
-    print("="*60)
-    print("System Features:")
-    print("  • Face Recognition (MobileNetV2)")
-    print("  • Fingerprint Recognition (Custom CNN)")
-    print("  • Palm Recognition (MobileNetV2)")
-    print("  • Weighted Score Fusion")
-    print("  • Camera Capture & File Upload")
-    print("="*60)
+    print("\n" + "=" * 60)
+    print("      SECURE HYBRID MULTI-MODAL BIOMETRIC AUTHENTICATION")
+    print("=" * 60)
+    print("  Engine Pipeline:")
+    print("    • Facematch: ArcFace / ResNet Architecture")
+    print("    • Fingerprint: Customized Deep Siamese Network")
+    print("    • Palmprint: Deep CNN feature-extractor")
+    print("    • Fusion: Self-Attention Transformer Classifier")
+    print("=" * 60)
     
     main()
-
-'''import os
-import sys
-from inference.verify_face import verify as verify_face
-from inference.verify_finger import verify as verify_finger
-from inference.verify_palm import verify as verify_palm
-from fusion.weighted_fusion import weighted_fusion as fuse
-
-def check_input_files():
-    """Check if input images exist"""
-    required = ["input/face.jpg", "input/finger.jpg", "input/palm.jpg"]
-    missing = [f for f in required if not os.path.exists(f)]
-    
-    if missing:
-        print("❌ Missing input images:")
-        for f in missing:
-            print(f"   - {f}")
-        print("\nPlease:")
-        print("1. Create 'input/' folder")
-        print("2. Place face.jpg, finger.jpg, palm.jpg in it")
-        print("3. Or use a UI tool to capture images")
-        return False
-    return True
-
-def simple_verification():
-    """Simple verification without UI"""
-    print("="*60)
-    print("       HYBRID MULTI-MODAL BIOMETRIC SYSTEM")
-    print("="*60)
-    
-    if not check_input_files():
-        return
-    
-    print("\n🔍 Identifying person...")
-    
-    try:
-        # Step 1: Identify from each modality
-        face_person, face_score = verify_face("input/face.jpg")
-        finger_person, finger_score = verify_finger("input/finger.jpg")
-        palm_person, palm_score = verify_palm("input/palm.jpg")
-        
-        print(f"\n📊 Individual Modality Results:")
-        print(f"   Face:        {face_person} ({face_score:.3f})")
-        print(f"   Fingerprint: {finger_person} ({finger_score:.3f})")
-        print(f"   Palm:        {palm_person} ({palm_score:.3f})")
-        
-        # Step 2: Check if all agree
-        if face_person == finger_person == palm_person:
-            identified_person = face_person
-            print(f"\n✅ All modalities agree: {identified_person}")
-            
-            # Step 3: Verify this specific person
-            print(f"\n🔐 Verifying {identified_person}...")
-            face_verify = verify_face("input/face.jpg", identified_person)
-            finger_verify = verify_finger("input/finger.jpg", identified_person)
-            palm_verify = verify_palm("input/palm.jpg", identified_person)
-            
-            # Step 4: Fusion
-            final_score = fuse(face_verify, finger_verify, palm_verify)
-            
-            print(f"\n📈 Verification Scores:")
-            print(f"   Face:        {face_verify:.3f}")
-            print(f"   Fingerprint: {finger_verify:.3f}")
-            print(f"   Palm:        {palm_verify:.3f}")
-            print(f"   Fusion:      {final_score:.3f}")
-            
-            # Step 5: Decision
-            THRESHOLD = 0.85
-            print("\n" + "-"*60)
-            if final_score >= THRESHOLD:
-                print(f"✅ ACCESS GRANTED for {identified_person}")
-                print(f"   Confidence: {final_score:.1%}")
-                print(f"   Security Level: {'HIGH' if final_score > 0.9 else 'MEDIUM'}")
-            else:
-                print(f"❌ ACCESS DENIED")
-                print(f"   Score {final_score:.3f} < Threshold {THRESHOLD}")
-            
-        else:
-            print("\n❌ MODALITIES DISAGREE - ACCESS DENIED")
-            print(f"   Face says: {face_person}")
-            print(f"   Finger says: {finger_person}")
-            print(f"   Palm says: {palm_person}")
-            print("\n⚠️  Possible security threat or poor quality images")
-            
-    except Exception as e:
-        print(f"\n❌ Verification failed: {e}")
-        print("Please ensure:")
-        print("1. Models are trained (run training scripts first)")
-        print("2. Images are valid JPG/PNG files")
-        print("3. Input images are clear and properly captured")
-    
-    print("="*60)
-
-def quick_evaluation():
-    """Run quick evaluation"""
-    print("\n📊 Running evaluation...")
-    os.system("cd evaluation && python evaluate.py")
-    input("\nPress Enter to continue...")
-
-def main():
-    """Main menu"""
-    while True:
-        print("\n" + "="*60)
-        print("            HYBRID BIOMETRIC SYSTEM")
-        print("="*60)
-        print("1. Verify Person (using input/ folder images)")
-        print("2. Run System Evaluation")
-        print("3. Exit")
-        
-        try:
-            choice = input("\nSelect option (1-3): ").strip()
-            
-            if choice == "1":
-                simple_verification()
-            elif choice == "2":
-                quick_evaluation()
-            elif choice == "3":
-                print("\n👋 Goodbye!")
-                break
-            else:
-                print("❌ Invalid choice. Please enter 1, 2, or 3.")
-        except KeyboardInterrupt:
-            print("\n\n👋 Goodbye!")
-            break
-        except Exception as e:
-            print(f"❌ Error: {e}")
-
-if __name__ == "__main__":
-    # Check if trained models exist
-    required_models = [
-        "models/face_model.h5",
-        "models/finger_model.h5", 
-        "models/palm_model.h5",
-        "models/face_classes.json"
-    ]
-    
-    missing_models = [m for m in required_models if not os.path.exists(m)]
-    
-    if missing_models:
-        print("❌ Missing trained models:")
-        for m in missing_models:
-            print(f"   - {m}")
-        print("\nPlease train models first:")
-        print("cd training && python train_face.py")
-        print("cd training && python train_finger.py")
-        print("cd training && python train_palm.py")
-        sys.exit(1)
-    
-    main()'''

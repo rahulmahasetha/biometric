@@ -1,0 +1,25 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment and packaging
+.env
+.venv
+env/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local cache and temporary captures
+input/
+.ipynb_checkpoints/
+.vscode/
+.idea/
+*.log
